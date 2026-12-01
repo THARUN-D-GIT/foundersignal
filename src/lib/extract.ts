@@ -1,8 +1,13 @@
 
 import * as cheerio from "cheerio";
 import * as ipaddr from "ipaddr.js";
+import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
+import { get as httpGet } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import { get as httpsGet } from "node:https";
 import { isIP } from "node:net";
+import type { LookupFunction } from "node:net";
 import { z } from "zod";
 
 const WebsiteUrlSchema = z.string().url();
@@ -11,6 +16,29 @@ const MAX_HTML_SIZE = 2 * 1024 * 1024;
 const MAX_TEXT_LENGTH = 12000;
 const MAX_REDIRECTS = 3;
 const REQUEST_TIMEOUT = 10000;
+
+type ResolvedAddress = LookupAddress;
+
+type ValidatedWebsiteUrl = {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+};
+
+type WebsiteResponse = {
+  statusCode: number;
+  headers: IncomingHttpHeaders;
+  body: AsyncIterable<Uint8Array>;
+  discard?: () => void;
+};
+
+type WebsiteDependencies = {
+  resolveHost: (hostname: string) => Promise<ResolvedAddress[]>;
+  request: (target: ValidatedWebsiteUrl) => Promise<WebsiteResponse>;
+};
+
+const resolveHost = (hostname: string) =>
+  lookup(hostname, { all: true, verbatim: true });
 
 function isPublicIp(address: string): boolean {
   try {
@@ -21,7 +49,27 @@ function isPublicIp(address: string): boolean {
   }
 }
 
-async function validateWebsiteUrl(input: string): Promise<URL> {
+function getHostname(url: URL): string {
+  return url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+export function createPinnedLookup(
+  address: string,
+  family: 4 | 6
+): LookupFunction {
+  return (_hostname, lookupOptions, callback) => {
+    if (lookupOptions.all) {
+      callback(null, [{ address, family }]);
+    } else {
+      callback(null, address, family);
+    }
+  };
+}
+
+export async function validateWebsiteUrl(
+  input: string,
+  resolve: WebsiteDependencies["resolveHost"] = resolveHost
+): Promise<ValidatedWebsiteUrl> {
   const result = WebsiteUrlSchema.safeParse(input.trim());
 
   if (!result.success) {
@@ -42,9 +90,7 @@ async function validateWebsiteUrl(input: string): Promise<URL> {
     throw new Error("Unsupported website port.");
   }
 
-  const hostname = url.hostname
-    .replace(/^\[|\]$/g, "")
-    .toLowerCase();
+  const hostname = getHostname(url);
 
   if (
     hostname === "localhost" ||
@@ -57,53 +103,107 @@ async function validateWebsiteUrl(input: string): Promise<URL> {
 
   if (isIP(hostname)) {
     if (!isPublicIp(hostname)) {
-      throw new Error("Private IP addresses are not allowed.");
+      throw new Error("Website resolves to a private, reserved, or non-public IP address.");
     }
-  } else {
-    let addresses;
-
-    try {
-      addresses = await lookup(hostname, {
-        all: true,
-        verbatim: true,
-      });
-    } catch {
-      throw new Error("Unable to resolve this website.");
-    }
-
-    if (
-      addresses.length === 0 ||
-      addresses.some((entry) => !isPublicIp(entry.address))
-    ) {
-      throw new Error("Website resolves to an unsafe IP address.");
-    }
+    return {
+      url,
+      address: hostname,
+      family: isIP(hostname) as 4 | 6,
+    };
   }
 
-  return url;
+  let addresses: ResolvedAddress[];
+
+  try {
+    addresses = await resolve(hostname);
+  } catch {
+    throw new Error("Unable to resolve this website.");
+  }
+
+  const uniqueAddresses = [
+    ...new Map(addresses.map((entry) => [entry.address, entry])).values(),
+  ];
+
+  if (
+    uniqueAddresses.length === 0 ||
+    uniqueAddresses.some(
+      (entry) =>
+        !isPublicIp(entry.address) ||
+        ![4, 6].includes(entry.family) ||
+        isIP(entry.address) !== entry.family
+    )
+  ) {
+    throw new Error("Website resolves to an unsafe or ambiguous IP address.");
+  }
+
+  const destination = uniqueAddresses[0];
+
+  return {
+    url,
+    address: destination.address,
+    family: destination.family as 4 | 6,
+  };
 }
 
-async function fetchWebsite(
-  initialUrl: string
+function requestPinnedWebsite(
+  target: ValidatedWebsiteUrl
+): Promise<WebsiteResponse> {
+  const { url, address, family } = target;
+  const hostname = getHostname(url);
+  const options = {
+    hostname,
+    port: url.port || undefined,
+    path: `${url.pathname}${url.search}`,
+    method: "GET",
+    agent: false as const,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    headers: {
+      "User-Agent": "FounderSignal/1.0",
+      Accept: "text/html,application/xhtml+xml",
+    },
+    lookup: createPinnedLookup(address, family),
+    ...(url.protocol === "https:" && isIP(hostname) === 0
+      ? { servername: hostname }
+      : {}),
+  };
+  const request = url.protocol === "https:" ? httpsGet : httpGet;
+
+  return new Promise((resolve, reject) => {
+    const clientRequest = request(options, (response: IncomingMessage) => {
+      resolve({
+        statusCode: response.statusCode ?? 0,
+        headers: response.headers,
+        body: response,
+        discard: () => response.destroy(),
+      });
+    });
+
+    clientRequest.once("error", reject);
+  });
+}
+
+export async function fetchWebsite(
+  initialUrl: string,
+  dependencies: WebsiteDependencies = {
+    resolveHost,
+    request: requestPinnedWebsite,
+  }
 ): Promise<{ html: string; finalUrl: string }> {
   let currentUrl = initialUrl;
 
   for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
-    const safeUrl = await validateWebsiteUrl(currentUrl);
+    const validated = await validateWebsiteUrl(
+      currentUrl,
+      dependencies.resolveHost
+    );
+    const response = await dependencies.request(validated);
+    const safeUrl = validated.url;
 
-    const response = await fetch(safeUrl, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
-      headers: {
-        "User-Agent": "FounderSignal/1.0",
-        Accept: "text/html,application/xhtml+xml",
-      },
-    });
+    if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+      response.discard?.();
+      const location = response.headers.location;
 
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get("location");
-
-      if (!location) {
+      if (typeof location !== "string" || !location.trim()) {
         throw new Error("Invalid website redirect.");
       }
 
@@ -115,56 +215,42 @@ async function fetchWebsite(
       continue;
     }
 
-    if (!response.ok) {
-      throw new Error(`Website returned HTTP ${response.status}.`);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      response.discard?.();
+      throw new Error(`Website returned HTTP ${response.statusCode}.`);
     }
 
-    const contentType = response.headers.get("content-type") || "";
+    const contentType = String(response.headers["content-type"] ?? "");
 
     if (
       !contentType.includes("text/html") &&
       !contentType.includes("application/xhtml+xml")
     ) {
+      response.discard?.();
       throw new Error("URL does not return an HTML page.");
     }
 
-    const declaredSize = Number(
-      response.headers.get("content-length") || 0
-    );
+    const declaredSize = Number(response.headers["content-length"] ?? 0);
 
     if (declaredSize > MAX_HTML_SIZE) {
+      response.discard?.();
       throw new Error("Website content is too large.");
     }
 
-    if (!response.body) {
-      throw new Error("Website returned an empty response.");
-    }
-
-    const reader = response.body.getReader();
-   const decoder = new TextDecoder("utf-8");
+    const decoder = new TextDecoder("utf-8");
     let html = "";
     let totalSize = 0;
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
+    for await (const chunk of response.body) {
+      totalSize += chunk.byteLength;
 
-        if (done) break;
-
-        totalSize += value.byteLength;
-
-        if (totalSize > MAX_HTML_SIZE) {
-          await reader.cancel();
-          throw new Error("Website content exceeds the size limit.");
-        }
-
-        html += decoder.decode(value, { stream: true });
+      if (totalSize > MAX_HTML_SIZE) {
+        throw new Error("Website content exceeds the size limit.");
       }
 
-      html += decoder.decode();
-    } finally {
-      reader.releaseLock();
+      html += decoder.decode(chunk, { stream: true });
     }
+    html += decoder.decode();
 
     return {
       html,
@@ -258,11 +344,7 @@ function parseWebsite(html: string, sourceUrl: string) {
 }
 
 export async function extractCompanyWebsite(input: string) {
-  const initialUrl = await validateWebsiteUrl(input);
-
-  const { html, finalUrl } = await fetchWebsite(
-    initialUrl.toString()
-  );
+  const { html, finalUrl } = await fetchWebsite(input);
 
   return parseWebsite(html, finalUrl);
 }

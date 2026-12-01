@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:evidence": "node --test tests/evidence-recovery.test.mjs tests/security.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
