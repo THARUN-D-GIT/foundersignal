@@ -88,13 +88,15 @@ export async function POST(request: NextRequest) {
     const message =
       status === 429
         ? "AI provider rate limit reached. Please try again."
-        : status >= 500
-          ? "AI providers are temporarily unavailable. Please try again."
-          : error instanceof RequestBodyError
-            ? error.message
-          : error instanceof Error
-            ? error.message
-            : "An unexpected error occurred.";
+        : status === 503
+          ? "The generation service is temporarily unavailable. Please try again shortly."
+          : status >= 500
+            ? "AI providers are temporarily unavailable. Please try again."
+            : error instanceof RequestBodyError
+              ? error.message
+              : error instanceof Error
+                ? error.message
+                : "An unexpected error occurred.";
 
     return NextResponse.json(
       { success: false, error: message },

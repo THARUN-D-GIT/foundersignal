@@ -68,7 +68,8 @@ function getApiError(value: unknown): string | null {
 
 export default function Home() {
   const [website, setWebsite] = useState("");
-  const [message, setMessage] = useState("");
+  const [formMessage, setFormMessage] = useState("");
+  const [generationError, setGenerationError] = useState("");
   const [result, setResult] = useState<GenerateApiSuccess["data"] | null>(
     null
   );
@@ -78,10 +79,15 @@ export default function Home() {
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
+    setFormMessage("");
+    setGenerationError("");
+    setResult(null);
+    setCopied(null);
+
     const url = website.trim();
 
     if (!url) {
-      setMessage("Please enter a company website.");
+      setFormMessage("Please enter a company website.");
       return;
     }
 
@@ -92,18 +98,17 @@ export default function Home() {
         !["http:", "https:"].includes(parsedUrl.protocol) ||
         !parsedUrl.hostname
       ) {
-        setMessage("Enter a valid website URL starting with http:// or https://.");
+        setFormMessage(
+          "Enter a valid website URL starting with http:// or https://."
+        );
         return;
       }
     } catch {
-      setMessage("Enter a valid website URL, such as https://example.com.");
+      setFormMessage("Enter a valid website URL, such as https://example.com.");
       return;
     }
 
     setIsLoading(true);
-    setMessage("");
-    setResult(null);
-    setCopied(null);
 
     try {
       const response = await fetch("/api/generate", {
@@ -135,7 +140,7 @@ export default function Home() {
 
       setResult(payload.data);
     } catch (error) {
-      setMessage(
+      setGenerationError(
         error instanceof TypeError
           ? "Unable to reach FounderSignal. Check your connection and try again."
           : error instanceof Error
@@ -151,9 +156,11 @@ export default function Home() {
     try {
       await navigator.clipboard.writeText(text);
       setCopied(label);
-      setMessage("");
+      setFormMessage("");
     } catch {
-      setMessage("Copying failed. Check your browser clipboard permissions and try again.");
+      setFormMessage(
+        "Copying failed. Check your browser clipboard permissions and try again."
+      );
     }
   }
 
@@ -226,12 +233,19 @@ export default function Home() {
               value={website}
               onChange={(e) => {
                 setWebsite(e.target.value);
-                setMessage("");
+                setFormMessage("");
+                setGenerationError("");
                 setResult(null);
                 setCopied(null);
               }}
               placeholder="https://example.com"
-              aria-describedby={message ? "form-message" : undefined}
+              aria-describedby={
+                formMessage
+                  ? "form-message"
+                  : generationError
+                    ? "generation-error"
+                    : undefined
+              }
               className="w-full rounded-xl border border-gray-300 px-4 py-4 text-sm outline-none transition focus:border-indigo-500 focus:ring-4 focus:ring-indigo-100"
             />
 
@@ -254,14 +268,27 @@ export default function Home() {
             </button>
           </form>
 
-          {message && (
+          {formMessage && (
             <p
               id="form-message"
               role="alert"
               className="mt-4 rounded-lg border border-red-100 bg-red-50 p-3 text-sm text-red-700"
             >
-              {message}
+              {formMessage}
             </p>
+          )}
+
+          {generationError && (
+            <div
+              id="generation-error"
+              role="alert"
+              className="mt-4 rounded-lg border border-red-100 bg-red-50 p-3 text-left text-sm text-red-700"
+            >
+              <p className="font-semibold">
+                We couldn&apos;t generate your openers.
+              </p>
+              <p className="mt-1">{generationError}</p>
+            </div>
           )}
 
           <div className="mt-5 flex flex-wrap justify-center gap-x-5 gap-y-2 text-xs text-gray-400">
@@ -271,7 +298,7 @@ export default function Home() {
           </div>
         </div>
 
-        {result && (
+        {result && !generationError && (
           <section
             aria-labelledby="results-heading"
             aria-live="polite"

@@ -201,6 +201,90 @@ test("returns HTTP 503 when distributed rate limiting is unavailable", async () 
   assert.match((await response.json()).error, /temporarily unavailable/);
 });
 
+test("returns a friendly insufficient-evidence error without success results", async () => {
+  const nextServer = {
+    NextResponse: {
+      json: (body, init) => Response.json(body, init),
+    },
+  };
+  const { POST } = loadTypeScript(
+    path.join("src", "app", "api", "generate", "route.ts"),
+    {
+      "next/server": nextServer,
+      "@/lib/extract": { extractCompanyWebsite: async () => ({}) },
+      "@/lib/ai-provider": {
+        generateColdEmailOpener: async () => {
+          throw new Error(
+            "We couldn't find enough distinct website evidence to create three verified openers. Try a website with more company or product details."
+          );
+        },
+      },
+      "@/lib/rate-limit": {
+        checkGenerateRateLimit: async () => ({
+          allowed: true,
+          retryAfterSeconds: 0,
+        }),
+      },
+      "@/lib/request-body": requestBodyModule,
+    }
+  );
+  const response = await POST(
+    new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com" }),
+    })
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 422);
+  assert.equal(body.success, false);
+  assert.match(body.error, /three verified openers.*Try a website with more company or product details/i);
+});
+
+test("returns retry guidance when the AI provider is temporarily unavailable", async () => {
+  const nextServer = {
+    NextResponse: {
+      json: (body, init) => Response.json(body, init),
+    },
+  };
+  const unavailable = Object.assign(new Error("Service Unavailable"), {
+    status: 503,
+  });
+  const { POST } = loadTypeScript(
+    path.join("src", "app", "api", "generate", "route.ts"),
+    {
+      "next/server": nextServer,
+      "@/lib/extract": { extractCompanyWebsite: async () => ({}) },
+      "@/lib/ai-provider": {
+        generateColdEmailOpener: async () => {
+          throw unavailable;
+        },
+      },
+      "@/lib/rate-limit": {
+        checkGenerateRateLimit: async () => ({
+          allowed: true,
+          retryAfterSeconds: 0,
+        }),
+      },
+      "@/lib/request-body": requestBodyModule,
+    }
+  );
+  const response = await POST(
+    new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "https://example.com" }),
+    })
+  );
+
+  assert.equal(response.status, 503);
+  assert.match(
+    (await response.json()).error,
+    /temporarily unavailable.*try again shortly/i
+  );
+});
+
 test("rejects invalid and oversized request bodies", async () => {
   const nextServer = {
     NextResponse: {
